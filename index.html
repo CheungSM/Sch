@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>My Visual Schedule</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;700&display=swap" rel="stylesheet">
+    <style>
+        body {
+            font-family: 'Inter', sans-serif;
+        }
+        .dragging {
+            opacity: 0.5;
+            border: 2px dashed #4f46e5;
+        }
+        .drag-over {
+            background-color: #c7d2fe !important; /* A light indigo */
+            border-color: #4f46e5;
+        }
+        .time-slot {
+            min-height: 80px; /* Ensure slots are large enough for dropping */
+            transition: background-color 0.2s, border-color 0.2s;
+        }
+        .time-slot-label {
+            font-size: 0.75rem;
+            font-weight: 600;
+            color: #6b7280;
+            position: absolute;
+            top: 4px;
+            left: 6px;
+        }
+        .edit-icon-btn {
+            cursor: pointer;
+            transition: transform 0.2s;
+        }
+        .edit-icon-btn:hover {
+            transform: scale(1.2);
+        }
+    </style>
+</head>
+<body class="bg-gray-100 text-gray-800">
+
+    <div id="app" class="container mx-auto p-4 md:p-8 max-w-7xl">
+        <header class="text-center mb-8">
+            <h1 class="text-4xl md:text-5xl font-bold text-indigo-600">My Hourly Schedule</h1>
+            <p class="text-lg text-gray-600 mt-2">Drag activities into the hourly time slots below.</p>
+        </header>
+
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-8">
+            
+            <!-- Column 1: Task Bank & Creation -->
+            <div class="lg:col-span-1">
+                <div class="bg-white p-6 rounded-2xl shadow-lg h-full flex flex-col">
+                    <h2 class="text-2xl font-bold mb-4 text-center">Activity Bank</h2>
+                    <div id="task-bank" class="min-h-[200px] bg-gray-50 rounded-lg p-4 space-y-3 flex-grow">
+                        <!-- Draggable task items will be injected here -->
+                    </div>
+                    <div class="mt-6">
+                        <h3 class="text-lg font-bold mb-3">Add a New Activity</h3>
+                        <div class="flex space-x-2">
+                             <input type="text" id="new-task-icon-input" value="🗒️" class="w-16 p-3 text-center border border-gray-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition">
+                            <input type="text" id="new-task-input" placeholder="e.g., Lunch" class="flex-grow p-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition">
+                            <button id="add-task-btn" class="bg-indigo-600 text-white px-4 py-2 rounded-lg font-semibold hover:bg-indigo-700 transition-colors shadow focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500">
+                                Add
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Column 2: The Hourly Schedule -->
+            <div class="lg:col-span-1">
+                <div id="schedule-container" class="bg-white p-6 rounded-2xl shadow-lg h-full">
+                    <div class="flex justify-between items-center mb-4">
+                        <h2 class="text-2xl font-bold text-center flex-grow">Today's Schedule</h2>
+                        <button id="clear-schedule-btn" title="Clear Schedule" class="text-gray-500 hover:text-red-600 transition-colors">
+                            <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>
+                        </button>
+                    </div>
+                    <div id="schedule" class="grid grid-cols-1 divide-y divide-gray-200 border border-gray-200 rounded-lg">
+                        <!-- Hourly time slots will be generated here -->
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, collection, onSnapshot, addDoc, deleteDoc, writeBatch, query, where, getDocs, setDoc, updateDoc, setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'visual-schedule-app-hourly';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+
+        let app, auth, db;
+        let isAuthReady = false;
+        let taskBankUnsubscribe = null;
+        let scheduleUnsubscribe = null;
+        let tasksCache = new Map();
+        let taskCollectionRef, scheduleCollectionRef;
+
+        async function initializeFirebase() {
+            try {
+                app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+                setLogLevel('debug');
+
+                auth.onAuthStateChanged(async (user) => {
+                    if (user) {
+                        taskCollectionRef = collection(db, `artifacts/${appId}/public/data/tasks`);
+                        scheduleCollectionRef = collection(db, `artifacts/${appId}/public/data/schedule`);
+                        isAuthReady = true;
+                        generateTimeSlots();
+                        await setupInitialData();
+                        setupFirestoreListeners();
+                    } else {
+                        signInAnonymously(auth).catch(err => console.error("Anonymous sign-in failed:", err));
+                    }
+                });
+            } catch (error) {
+                console.error("Firebase init failed:", error);
+            }
+        }
+        
+        function generateTimeSlots() {
+            const scheduleDiv = document.getElementById('schedule');
+            scheduleDiv.innerHTML = ''; // Clear existing
+            for (let hour = 0; hour < 24; hour++) {
+                const timeSlot = document.createElement('div');
+                const displayHour = hour % 12 === 0 ? 12 : hour % 12;
+                const ampm = hour < 12 ? 'AM' : 'PM';
+                timeSlot.className = 'time-slot relative p-4 pl-6 pt-8 border-gray-200 bg-gray-50';
+                timeSlot.dataset.hour = hour;
+                timeSlot.id = `slot-${hour}`;
+                timeSlot.innerHTML = `<span class="time-slot-label">${displayHour}:00 ${ampm}</span>`;
+                scheduleDiv.appendChild(timeSlot);
+
+                timeSlot.addEventListener('dragover', (e) => {
+                    e.preventDefault();
+                    timeSlot.classList.add('drag-over');
+                });
+                timeSlot.addEventListener('dragleave', () => timeSlot.classList.remove('drag-over'));
+                timeSlot.addEventListener('drop', handleDropOnSlot);
+            }
+        }
+
+        async function handleDropOnSlot(e) {
+            e.preventDefault();
+            e.stopPropagation();
+            this.classList.remove('drag-over');
+
+            const draggedId = e.dataTransfer.getData('text/plain');
+            const draggedElement = document.getElementById(draggedId);
+            if (!draggedElement || !draggedId.startsWith('task-')) return;
+            
+            const taskId = draggedElement.dataset.taskId;
+            const hour = this.dataset.hour;
+
+            try {
+                const scheduleDocRef = doc(db, scheduleCollectionRef.path, `slot-${hour}`);
+                await setDoc(scheduleDocRef, { taskId: taskId, timeSlot: parseInt(hour, 10) });
+            } catch (error) {
+                console.error("Error setting schedule item:", error);
+            }
+        }
+
+        async function setupInitialData() {
+            if (!isAuthReady) return;
+            const q = query(taskCollectionRef);
+            const snapshot = await getDocs(q);
+            if (snapshot.empty) {
+                console.log("Creating default tasks.");
+                const defaultTasks = [
+                    { text: "Breakfast", icon: "🥞" }, { text: "School", icon: "🏫" },
+                    { text: "Lunch", icon: "🥪" }, { text: "Therapy", icon: "🧠" },
+                    { text: "Play", icon: "🪁" }, { text: "Art", icon: "🎨" },
+                    { text: "Reading", icon: "📚" }, { text: "Dinner", icon: "🍕" },
+                    { text: "Bedtime", icon: "🌙" }
+                ];
+                const batch = writeBatch(db);
+                defaultTasks.forEach(task => {
+                    batch.set(doc(taskCollectionRef), task);
+                });
+                await batch.commit();
+            }
+        }
+
+        function setupFirestoreListeners() {
+            if (!isAuthReady) return;
+
+            if (taskBankUnsubscribe) taskBankUnsubscribe();
+            taskBankUnsubscribe = onSnapshot(taskCollectionRef, (snapshot) => {
+                tasksCache.clear();
+                const taskBank = document.getElementById('task-bank');
+                taskBank.innerHTML = '';
+                snapshot.docs.forEach(doc => {
+                    const taskData = { id: doc.id, ...doc.data() };
+                    tasksCache.set(taskData.id, taskData);
+                    taskBank.appendChild(createTaskElement(taskData, 'bank'));
+                });
+            });
+
+            if (scheduleUnsubscribe) scheduleUnsubscribe();
+            scheduleUnsubscribe = onSnapshot(scheduleCollectionRef, (snapshot) => {
+                document.querySelectorAll('.scheduled-item').forEach(item => item.remove());
+                snapshot.docs.forEach(doc => {
+                    const itemData = doc.data();
+                    const taskData = tasksCache.get(itemData.taskId);
+                    const slot = document.getElementById(`slot-${itemData.timeSlot}`);
+                    if (taskData && slot) {
+                        const existing = slot.querySelector('.scheduled-item');
+                        if (existing) existing.remove();
+                        slot.appendChild(createTaskElement(taskData, 'schedule', doc.id));
+                    }
+                });
+            });
+        }
+
+        function createTaskElement(taskData, type, scheduleId = null) {
+            const div = document.createElement('div');
+            div.className = 'group flex items-center justify-between bg-white p-2 rounded-lg shadow-sm border border-gray-200';
+            div.id = type === 'bank' ? `task-${taskData.id}` : `schedule-${scheduleId}`;
+            div.dataset.taskId = taskData.id;
+            
+            const iconSpan = document.createElement('span');
+            iconSpan.className = 'text-xl';
+            iconSpan.textContent = taskData.icon || '🗒️';
+
+            const textSpan = document.createElement('span');
+            textSpan.className = 'font-medium';
+            textSpan.textContent = taskData.text;
+
+            const contentDiv = document.createElement('div');
+            contentDiv.className = 'flex items-center space-x-2';
+            contentDiv.appendChild(iconSpan);
+            contentDiv.appendChild(textSpan);
+            div.appendChild(contentDiv);
+
+            if (type === 'bank') {
+                div.classList.add('cursor-grab');
+                div.draggable = true;
+                div.addEventListener('dragstart', (e) => {
+                    e.dataTransfer.setData('text/plain', e.target.id);
+                    e.target.classList.add('dragging');
+                });
+                div.addEventListener('dragend', (e) => e.target.classList.remove('dragging'));
+                iconSpan.classList.add('edit-icon-btn');
+                iconSpan.title = "Click to change icon";
+                iconSpan.addEventListener('click', () => handleIconEdit(iconSpan, taskData.id));
+
+                const deleteBtn = document.createElement('button');
+                deleteBtn.className = 'text-gray-400 hover:text-red-500 transition-colors opacity-0 group-hover:opacity-100';
+                deleteBtn.title = 'Delete from bank';
+                deleteBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M9 2a1 1 0 00-.894.553L7.382 4H4a1 1 0 000 2v10a2 2 0 002 2h8a2 2 0 002-2V6a1 1 0 100-2h-3.382l-.724-1.447A1 1 0 0011 2H9zM7 8a1 1 0 012 0v6a1 1 0 11-2 0V8zm4 0a1 1 0 012 0v6a1 1 0 11-2 0V8z" clip-rule="evenodd" /></svg>`;
+                deleteBtn.onclick = (e) => {
+                    e.stopPropagation();
+                    handleDeleteBankTask(taskData.id);
+                };
+                div.appendChild(deleteBtn);
+
+            } else {
+                div.classList.add('scheduled-item');
+                const deleteBtn = document.createElement('button');
+                deleteBtn.className = 'text-gray-400 hover:text-red-500';
+                deleteBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" /></svg>`;
+                deleteBtn.onclick = (e) => {
+                    e.stopPropagation();
+                    handleDeleteScheduleItem(scheduleId);
+                };
+                div.appendChild(deleteBtn);
+            }
+            return div;
+        }
+
+        function handleIconEdit(iconSpan, taskId) {
+            const input = document.createElement('input');
+            input.type = 'text';
+            input.value = iconSpan.textContent;
+            input.className = 'w-12 text-center bg-gray-100 rounded';
+            
+            iconSpan.replaceWith(input);
+            input.focus();
+            input.select();
+
+            const saveIcon = async () => {
+                const newIcon = input.value.trim();
+                if (newIcon && newIcon !== iconSpan.textContent) {
+                    try {
+                         await updateDoc(doc(taskCollectionRef, taskId), { icon: newIcon });
+                    } catch(e) {
+                        console.error("Error updating icon: ", e);
+                        input.replaceWith(iconSpan); // Revert on error
+                    }
+                } else {
+                     input.replaceWith(iconSpan); // Revert if no change
+                }
+                // The onSnapshot listener will handle replacing the input with the updated span on success.
+            };
+
+            input.addEventListener('blur', saveIcon);
+            input.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') input.blur();
+                if (e.key === 'Escape') input.replaceWith(iconSpan);
+            });
+        }
+
+        async function handleAddTask() {
+            if (!isAuthReady) return;
+            const textInput = document.getElementById('new-task-input');
+            const iconInput = document.getElementById('new-task-icon-input');
+            const taskText = textInput.value.trim();
+            const taskIcon = iconInput.value.trim() || '🗒️';
+            if (taskText) {
+                try {
+                    await addDoc(taskCollectionRef, { text: taskText, icon: taskIcon });
+                    textInput.value = '';
+                    iconInput.value = '🗒️';
+                } catch (error) {
+                    console.error("Error adding task:", error);
+                }
+            }
+        }
+
+        async function handleDeleteBankTask(taskId) {
+            if (!isAuthReady) return;
+            try {
+                const batch = writeBatch(db);
+                // 1. Delete task from the bank
+                const taskRef = doc(taskCollectionRef, taskId);
+                batch.delete(taskRef);
+
+                // 2. Find and delete all instances from the schedule
+                const q = query(scheduleCollectionRef, where("taskId", "==", taskId));
+                const scheduleItemsSnapshot = await getDocs(q);
+                scheduleItemsSnapshot.forEach(doc => {
+                    batch.delete(doc.ref);
+                });
+
+                await batch.commit();
+            } catch (error) {
+                console.error("Error deleting bank task:", error);
+            }
+        }
+
+        async function handleDeleteScheduleItem(scheduleId) {
+            if (!isAuthReady) return;
+            try {
+                await deleteDoc(doc(scheduleCollectionRef, scheduleId));
+            } catch (error) {
+                console.error("Error deleting schedule item:", error);
+            }
+        }
+        
+        async function handleClearSchedule() {
+            if (!isAuthReady) return;
+            try {
+                const batch = writeBatch(db);
+                const snapshot = await getDocs(scheduleCollectionRef);
+                snapshot.forEach(doc => batch.delete(doc.ref));
+                await batch.commit();
+            } catch (error) {
+                console.error("Error clearing schedule:", error);
+            }
+        }
+
+        document.getElementById('add-task-btn').addEventListener('click', handleAddTask);
+        document.getElementById('new-task-input').addEventListener('keypress', (e) => e.key === 'Enter' && handleAddTask());
+        document.getElementById('clear-schedule-btn').addEventListener('click', handleClearSchedule);
+        
+        window.onload = initializeFirebase;
+
+    </script>
+</body>
+</html>
